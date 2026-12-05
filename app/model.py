@@ -141,19 +141,117 @@ def _sample_loss_and_grads(
     return loss, dembed, dhead, dbias
 
 
+def _gradients_from_aggregates(
+    params: Params,
+    x: np.ndarray,
+    row_counts: np.ndarray,
+    target_counts: np.ndarray,
+    sample_count: int,
+) -> tuple[dict[str, np.ndarray], float]:
+    """Full-batch gradient from one forward pass per *distinct* bag.
+
+    ``x`` has shape (B, V): row ``b`` is a bag's raw word-frequency vector.
+    ``row_counts[b]`` is how many CSV/sample rows share that bag and
+    ``target_counts[b, t]`` how many of them target class ``t``.  All rows in
+    a bag produce identical logits, so summing their per-row gradients is
+    exactly ``(row_counts * probs - target_counts) / N``; no row is dropped
+    from the mean.  B is bounded by the caller's in-memory bag cap.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    row_counts = np.asarray(row_counts, dtype=np.float64)
+    target_counts = np.asarray(target_counts, dtype=np.float64)
+
+    hidden = x @ params.embed + x @ params.bias
+    logits = hidden @ params.head
+    shifted = logits - logits.max(axis=1, keepdims=True)
+    exp = np.exp(shifted)
+    denom = exp.sum(axis=1, keepdims=True)
+    probs = exp / denom
+    log_probs = shifted - np.log(denom)
+    loss = float(-(target_counts * log_probs).sum()) / sample_count
+
+    # Sum of the per-row dlogits over every row of this bag.
+    dlogits = (row_counts[:, None] * probs - target_counts) / sample_count
+    dhead = hidden.T @ dlogits
+    dhidden = dlogits @ params.head.T
+    dembed = x.T @ dhidden
+    return {
+        "embed": dembed,
+        "head": dhead,
+        "bias": dembed.copy(),
+    }, loss
+
+
+def _bags_from_samples(
+    samples: list[dict[str, Any]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Collapse samples with identical count vectors into bag aggregates.
+
+    Rows in the same bag share the forward pass; their target counts differ,
+    so every row still contributes to the full-batch mean gradient.
+    """
+    bags: dict[tuple[float, ...], dict[str, Any]] = {}
+    for s in samples:
+        x = np.asarray(s["x"], dtype=np.float64)
+        key = tuple(x.tolist())
+        bag = bags.get(key)
+        if bag is None:
+            bag = {
+                "x": x,
+                "rows": 0.0,
+                "targets": np.zeros(V, dtype=np.float64),
+            }
+            bags[key] = bag
+        bag["rows"] += 1.0
+        target = s.get("target")
+        if isinstance(target, str) and target in VOCAB:
+            target_id = VOCAB.index(target)
+        else:
+            target_id = (int(s["id"]) + 1) % V
+        bag["targets"][target_id] += 1.0
+
+    ordered = list(bags.values())
+    x = np.stack([b["x"] for b in ordered])
+    rows = np.asarray([b["rows"] for b in ordered], dtype=np.float64)
+    target_counts = np.stack([b["targets"] for b in ordered])
+    return x, rows, target_counts
+
+
+def batch_gradient_stats(
+    params: Params, samples: list[dict[str, Any]] | None = None
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Gradients for a batch plus how many forwards the optimized path used.
+
+    Identical bags are forwarded once even when they carry different targets.
+    """
+    samples = samples or SAMPLES
+    x, rows, target_counts = _bags_from_samples(samples)
+    grads, loss = _gradients_from_aggregates(
+        params, x, rows, target_counts, len(samples)
+    )
+    stats = {
+        "sample_count": len(samples),
+        "bag_count": len(x),
+        "forward_count": len(x),
+        "peak_bags": len(x),
+        "loss": loss,
+    }
+    return grads, stats
+
+
+BAG_STATS = {
+    "sample_count": len(SAMPLES),
+    "bag_count": len(_bags_from_samples(SAMPLES)[0]),
+    "forward_count": len(_bags_from_samples(SAMPLES)[0]),
+    "peak_bags": len(_bags_from_samples(SAMPLES)[0]),
+}
+
+
 def batch_gradients(
     params: Params, samples: list[dict[str, Any]] | None = None
 ) -> dict[str, np.ndarray]:
-    samples = samples or SAMPLES
-    g_embed = np.zeros_like(params.embed)
-    g_head = np.zeros_like(params.head)
-    g_bias = np.zeros_like(params.bias)
-    for s in samples:
-        _, de, dh, db = _sample_loss_and_grads(params, s, len(samples))
-        g_embed += de
-        g_head += dh
-        g_bias += db
-    return {"embed": g_embed, "head": g_head, "bias": g_bias}
+    grads, _stats = batch_gradient_stats(params, samples)
+    return grads
 
 
 def merged_embed_gradient(grads: dict[str, np.ndarray]) -> np.ndarray:
@@ -175,7 +273,13 @@ def train_step(
     """One SGD step: one update of the shared tensor, one of the independent one."""
     samples = samples or SAMPLES
     grads = batch_gradients(params, samples)
+    return sgd_train_step_from_grads(params, grads, lr)
 
+
+def sgd_train_step_from_grads(
+    params: Params, grads: dict[str, np.ndarray], lr: float = LR
+) -> Params:
+    """Apply one SGD update given already-accumulated full-batch gradients."""
     new_embed = params.embed - lr * merged_embed_gradient(grads)
     # The tie is re-established by assignment; head is never updated again.
     new_head = new_embed.T.copy()

@@ -27,8 +27,55 @@
 
 <main>
 <section class="card">
+  <h2>CSV 批训练（同词袋只前向一次）</h2>
+  <p class="hint">上传无表头 CSV，每行 6 列：<code>a,b,c,d,e,target</code>。前五列为 0～100 的整数词频，
+    最后一列为目标词 a～e。相同词频向量的行（不同目标也允许）共用一次前向；
+    每一行都计入全批平均梯度。整表流式写入临时磁盘，不整表载入内存；
+    处理时内存中同时保留的不同词袋数不超过下面的上限。</p>
+  <form method="post" action="{{ url_for('batch') }}" enctype="multipart/form-data" class="row">
+    <input type="file" name="csv" accept=".csv,text/csv,text/plain" required>
+    <label class="hint" for="max_bags">内存词袋上限</label>
+    <input id="max_bags" type="number" name="max_bags" min="1" max="10000"
+           value="{{ last_batch.max_bags_in_memory if last_batch and last_batch.max_bags_in_memory is defined else default_max_bags }}"
+           required>
+    <button type="submit">运行整批并更新 1 步</button>
+  </form>
+  <p class="hint small">整批成功才提交一次共享权重 SGD 更新、步数 +1；校验失败、运行出错，
+    或计算期间已单步训练 / 加载 / 重置，则丢弃本次批更新并保留当前权重与步数。
+    CSV 上传上限 2 MiB；聚合表与上传副本只写临时磁盘，请求结束即删除。</p>
+  {% if last_batch %}
+  <div class="result {{ 'ok' if last_batch.ok else ('pending' if last_batch.running else 'bad') }}">
+    {% if last_batch.running %}
+      <h3>批训练进行中</h3>
+      <p class="hint">已开始于 {{ last_batch.started_at }}，上限 {{ last_batch.max_bags_in_memory }} 个词袋。</p>
+    {% elif last_batch.ok %}
+      <h3>批训练已提交 <span class="pill">第 {{ state.step }} 步</span></h3>
+      <div class="metrics">
+        <div><label>样本数（行）</label><b>{{ last_batch.sample_count }}</b></div>
+        <div><label>不同词袋数</label><b>{{ last_batch.bag_count }}</b></div>
+        <div><label>实际前向次数</label><b>{{ last_batch.forward_count }}</b></div>
+        <div><label>内存词袋峰值</label><b>{{ last_batch.peak_bags }} / {{ last_batch.max_bags_in_memory }}</b></div>
+        <div><label>耗时</label><b>{{ '%.1f'|format(last_batch.total_elapsed_ms) }} ms</b></div>
+        <div><label>批平均损失</label><b>{{ '%.4f'|format(last_batch.loss) }}</b></div>
+      </div>
+      <p class="hint">文件 <code>{{ last_batch.filename }}</code>；分 {{ last_batch.chunk_count }} 块求梯度，
+        每块至多 {{ last_batch.rows_per_chunk }} 个词袋（等价于逐行累积后再更新，浮点误差内一致）。</p>
+    {% else %}
+      <h3>批更新已放弃 · 当前权重与步数保留</h3>
+      <p class="reason">{{ last_batch.reason }}</p>
+      {% if last_batch.sample_count is defined %}
+      <p class="hint">本次已读取 {{ last_batch.sample_count }} 行；未提交任何权重或步数变化。</p>
+      {% endif %}
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>当前模型 <span class="pill">第 {{ state.step }} 步</span></h2>
   <div class="card-head">
-    <h2>当前模型 <span class="pill">第 {{ state.step }} 步</span></h2>
+    <p class="hint">内置 6 条固定样本同样按词袋去重：{{ bag_stats.bag_count }} 个不同词袋，
+      {{ bag_stats.forward_count }} 次前向（共 {{ bag_stats.sample_count }} 行）。</p>
     <form method="post" action="{{ url_for('train') }}" class="inline">
       <button type="submit">训练 1 步（SGD）</button>
     </form>
@@ -185,6 +232,8 @@
         梯度范数：embed {{ '%.3g'|format(v.gradient_summary.embed_norm) }}，
         head {{ '%.3g'|format(v.gradient_summary.head_norm) }}，
         合并后 {{ '%.3g'|format(v.gradient_summary.merged_norm) }}。
+        {% if v.bag_stats %}内置样例 {{ v.bag_stats.sample_count }} 行 /
+        {{ v.bag_stats.bag_count }} 个不同词袋，实际前向 {{ v.bag_stats.forward_count }} 次。{% endif %}
       </p>
     {% endif %}
   </div>
@@ -194,7 +243,7 @@
 </section>
 </main>
 <footer>
-  <p>样例：6 条固定样本 · 词表 5 · 维度 4 · SGD lr=0.5 · 每步全批量。</p>
+  <p>样例：6 条固定样本（5 个不同词袋）· 词表 5 · 维度 4 · SGD lr=0.5 · 每步全批量。</p>
 </footer>
 </body>
 </html>
