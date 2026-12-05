@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>共享权重检查点验证</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <div>
+    <h1>共享权重检查点验证</h1>
+    <p class="sub">词嵌入与输出层共享同一份权重（输出层取其转置）；另有一块数值相同的独立权重，用作对照。</p>
+  </div>
+  <form method="post" action="{{ url_for('reset') }}" class="inline">
+    <button class="ghost" type="submit">重置模型</button>
+  </form>
+</header>
+
+<div class="flashes">
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for cat, msg in messages %}
+    <div class="flash {{ cat }}">{{ msg }}</div>
+  {% endfor %}
+{% endwith %}
+</div>
+
+<main>
+<section class="card">
+  <div class="card-head">
+    <h2>当前模型 <span class="pill">第 {{ state.step }} 步</span></h2>
+    <form method="post" action="{{ url_for('train') }}" class="inline">
+      <button type="submit">训练 1 步（SGD）</button>
+    </form>
+  </div>
+  <p class="hint">共享权重是词嵌入 <code>embed</code>，输出层为 <code>head = embed.T</code>。独立权重 <code>bias</code> 初值与 <code>embed</code> 数值相同，但从不参与合并梯度。</p>
+  <div class="grid3">
+    {% for name, arr in [('embed', params.embed), ('head', params.head), ('bias', params.bias)] %}
+    <div class="matrix">
+      <h3>{{ name }} <span class="dims">{{ arr.shape[0] }}×{{ arr.shape[1] }}</span>
+        {% if name == 'head' %}<span class="tag tied">共享 · 转置视图</span>
+        {% elif name == 'embed' %}<span class="tag tied">共享 · 主副本</span>
+        {% else %}<span class="tag indep">独立</span>{% endif %}
+      </h3>
+      <table>
+        {% for row in arr %}
+        <tr>
+          {% for v in row %}<td>{{ '%.4f'|format(v) }}</td>{% endfor %}
+        </tr>
+        {% endfor %}
+      </table>
+      <p class="hint small">每行为一个 token 的向量（embed 行对应词表项，head 行为维度）。</p>
+    </div>
+    {% endfor %}
+  </div>
+  <p class="hint">共享绑定校验：<code>max |head − embed.T|</code> =
+    <strong>{{ '%.3g'|format(tied_deviation) }}</strong>（必须为 0）。</p>
+</section>
+
+<section class="card">
+  <h2>检查点大小</h2>
+  <div class="size-grid">
+    <div class="size-card">
+      <h3>全量 NPZ</h3>
+      <p class="big">{{ info.full.bytes | bytes_fmt }}</p>
+      <p class="hint">三个数组齐全，旧脚本可按名字逐数组读取。</p>
+      <ul class="arrays">
+        {% for k, v in info.full.arrays.items() %}
+        <li><code>{{ k }}</code><span>{{ v | bytes_fmt }}</span></li>
+        {% endfor %}
+      </ul>
+      <form method="post" action="{{ url_for('export') }}" class="inline">
+        <input type="hidden" name="fmt" value="full_npz">
+        <button type="submit">导出全量</button>
+      </form>
+    </div>
+    <div class="size-card">
+      <h3>共享权重 NPZ</h3>
+      <p class="big">{{ info.tied.bytes | bytes_fmt }}</p>
+      <p class="hint">只存一份共享权重（<code>tied_weights</code>）与 <code>__binding__</code> 绑定关系，加载时由它派生出 embed/head。</p>
+      <ul class="arrays">
+        {% for k, v in info.tied.arrays.items() %}
+        <li><code>{{ k }}</code><span>{{ v | bytes_fmt }}</span></li>
+        {% endfor %}
+      </ul>
+      <form method="post" action="{{ url_for('export') }}" class="inline">
+        <input type="hidden" name="fmt" value="tied_npz">
+        <button type="submit">导出共享版</button>
+      </form>
+    </div>
+    <div class="size-card highlight">
+      <h3>体积差</h3>
+      <p class="big">−{{ info.saved_bytes | bytes_fmt }}</p>
+      <p class="hint">全量 {{ info.full.bytes | bytes_fmt }}，共享版 {{ info.tied.bytes | bytes_fmt }}。
+        共享版少存一份 {{ info.shared_array_bytes | bytes_fmt }} 的数组；绑定关系以 JSON 元数据保留。</p>
+      <p class="hint">共享版用压缩容器写出，避免 ZIP 条目开销抵消掉省下的数组。</p>
+    </div>
+  </div>
+
+  <div class="two-col">
+    {% for fmt, label in [('full_npz', '全量 NPZ'), ('tied_npz', '共享权重 NPZ')] %}
+    {% set meta = exported.get(fmt) %}
+    <div class="subcard">
+      <h3>{{ label }}</h3>
+      {% if meta %}
+        <p>已导出：{{ meta.bytes | bytes_fmt }}，导出时处于第 {{ meta.step }} 步。</p>
+        <div class="row">
+          <a class="button" href="{{ url_for('download', fmt=fmt) }}">下载</a>
+          <form method="post" action="{{ url_for('verify') }}" class="inline">
+            <input type="hidden" name="fmt" value="{{ fmt }}">
+            <button type="submit">导出 → 加载 → 续训对比</button>
+          </form>
+        </div>
+      {% else %}
+        <p class="hint">尚未导出。可以先导出，再执行加载对比。</p>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+</section>
+
+<section class="card">
+  <h2>上传并加载检查点</h2>
+  <p class="hint">用自己的 NPZ 覆盖当前模型。若旧格式里 <code>embed</code> 与 <code>head</code> 的转置关系对不上，将拒绝加载并保留当前模型。</p>
+  <form method="post" action="{{ url_for('load_upload') }}" enctype="multipart/form-data" class="row">
+    <input type="file" name="checkpoint" accept=".npz,application/octet-stream" required>
+    <button type="submit">加载</button>
+  </form>
+  {% if last_load %}
+  <div class="result {{ 'ok' if last_load.loaded else 'bad' }}">
+    <h3>{{ '加载成功' if last_load.loaded else '加载被拒绝 · 已保留当前模型' }}</h3>
+    <p>文件：<code>{{ last_load.filename }}</code>（{{ last_load.bytes | bytes_fmt }}）</p>
+    {% if last_load.loaded and last_load.changed %}
+      <p class="hint">与加载前当前模型的最大差：embed {{ '%.3g'|format(last_load.changed.embed) }}，
+        head {{ '%.3g'|format(last_load.changed.head) }}，
+        bias {{ '%.3g'|format(last_load.changed.bias) }}。</p>
+    {% endif %}
+    {% if last_load.reason %}<p class="reason">{{ last_load.reason }}</p>{% endif %}
+    {% if last_load.report %}
+      <p class="hint">识别格式：<code>{{ last_load.report.format }}</code>
+      {% if last_load.report.mismatch_max_abs is defined %}
+        ；两份共享数组最大差 <code>{{ '%.6g'|format(last_load.report.mismatch_max_abs) }}</code>
+      {% endif %}
+      </p>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>续训对比</h2>
+  <p class="hint">对同一份导出检查点，分别“加载后再训练 {{ last_verify.steps if last_verify and last_verify.steps is defined else 2 }} 步”与“不中断连续训练同样步数”，用同一组样例梯度比较最终权重。</p>
+  {% if last_verify %}
+  {% set v = last_verify %}
+  <div class="result {{ 'ok' if v.ok and v.exact_match_after_two_steps else 'bad' }}">
+    <h3>{% if not v.ok %}检查点被拒绝{% elif v.exact_match_after_two_steps %}权重一致{% else %}检查点与当前模型不同步{% endif %}
+      <span class="pill">{{ v.fmt }}</span></h3>
+    <p class="hint">检查点导出于第 {{ v.checkpoint_step }} 步；当前会话在第 {{ state.step }} 步。{% if v.exact_match_after_two_steps %}加载分支与连续训练分支起点相同，两步后逐位一致。{% else %}导出后当前模型又训练过，分支起点不同；差异即检查点漂移量。{% endif %}</p>
+    {% if not v.ok %}
+      <p class="reason">{{ v.reason }}</p>
+    {% else %}
+      <div class="metrics">
+        <div><label>加载回读差异（训练前）</label><b>{{ '%.3g'|format(v.max_roundtrip_diff) }}</b></div>
+        <div><label>两步后最大差异</label><b>{{ '%.3g'|format(v.max_after_two_steps_diff) }}</b></div>
+        <div><label>精确一致</label><b>{{ '是' if v.exact_match_after_two_steps else '否' }}</b></div>
+        <div><label>检查点大小</label><b>{{ v.checkpoint_bytes | bytes_fmt }}</b></div>
+        <div><label>检查点导出时的步数</label><b>{{ v.checkpoint_step }}</b></div>
+      </div>
+      <p class="hint">“加载回读差异”为训练前两份权重的最大差；两步后再比较加载分支与不中断连续训练分支。</p>
+      <table class="diff-table">
+        <thead><tr><th>数组</th><th>加载后 vs 连续训练 · 最大绝对差</th></tr></thead>
+        <tbody>
+        {% for k, val in v.after_two_steps_diff.items() %}
+          <tr><td><code>{{ k }}</code></td><td>{{ '%.3g'|format(val) }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      <p class="hint">
+        共享绑定复检 max|head−embed.T|：加载分支 {{ '%.3g'|format(v.tied_recheck.loaded_max_deviation) }}，
+        连续分支 {{ '%.3g'|format(v.tied_recheck.continuous_max_deviation) }}。<br>
+        两步后独立权重与共享权重的差（应不为零，证明独立更新）：
+        {{ '%.3g'|format(v.independent_divergence_after_two_steps) }}。
+      </p>
+      <p class="hint">
+        梯度范数：embed {{ '%.3g'|format(v.gradient_summary.embed_norm) }}，
+        head {{ '%.3g'|format(v.gradient_summary.head_norm) }}，
+        合并后 {{ '%.3g'|format(v.gradient_summary.merged_norm) }}。
+      </p>
+    {% endif %}
+  </div>
+  {% else %}
+  <p class="hint">还没有对比结果。先在上方导出检查点，然后点击“导出 → 加载 → 续训对比”。</p>
+  {% endif %}
+</section>
+</main>
+<footer>
+  <p>样例：6 条固定样本 · 词表 5 · 维度 4 · SGD lr=0.5 · 每步全批量。</p>
+</footer>
+</body>
+</html>

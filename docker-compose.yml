@@ -1,0 +1,27 @@
+services:
+  demo:
+    build: .
+    image: shared-weight-checkpoint-demo:local
+    ports:
+      - "5000:5000"
+    environment:
+      # Replace with a random value for anything beyond local use:
+      #   python -c "import secrets; print(secrets.token_hex(32))"
+      FLASK_SECRET_KEY: "compose-demo-secret-change-me"
+      DATA_DIR: /data
+    volumes:
+      - demo-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=2)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  demo-data:
